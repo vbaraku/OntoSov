@@ -57,7 +57,7 @@ class PolicyEvaluationServiceTest {
     private static final String TEST_TABLE_NAME = "users";
     private static final String TEST_DATA_PROPERTY = "email";
     private static final String TEST_SCHEMA_PROPERTY = "http://schema.org/email";
-    private static final String TEST_ENTITY_ID = "http://example.org/resource#User/1";
+    private static final String TEST_ENTITY_ID = "http://example.org/resource#User/9998/testdb/users/1";
     private static final String TEST_PURPOSE = "Service Provision";
     private static final String TEST_AI_ALGORITHM = "RandomForest";
     private static final String TEST_POLICY_GROUP_ID = "pg-test-12345";
@@ -429,6 +429,39 @@ class PolicyEvaluationServiceTest {
                     "Should be DENIED when purpose doesn't match");
             assertTrue(decision.getReason().contains("constraints not satisfied"),
                     "Reason should mention constraints not satisfied");
+        }
+
+        @Test
+        @DisplayName("Test: Purpose under the required purpose in the DPV hierarchy should return PERMIT, the reverse DENY")
+        void testPurposeHierarchy() throws IOException {
+            // Setup
+            setupPropertyAccessMocks();
+
+            Map<String, Object> constraints = new HashMap<>();
+            constraints.put("purpose", "Research and Development");
+            PolicyGroupDTO policy = createPolicyGroup(createAllPermissions(), constraints, new HashMap<>());
+
+            when(odrlService.policyExistsForProperty(eq(TEST_SUBJECT_ID), eq(TEST_DATA_SOURCE), eq(TEST_SCHEMA_PROPERTY)))
+                    .thenReturn(true);
+            when(odrlService.checkPropertyAccess(anyLong(), anyLong(), anyString(), anyString(), eq("read")))
+                    .thenReturn(true);
+            when(policyGroupService.getPolicyGroupsBySubject(TEST_SUBJECT_ID))
+                    .thenReturn(Collections.singletonList(policy));
+            setupPolicyAssignments(policy.getId());
+
+            // A narrower purpose satisfies the policy, as a label and as a URI
+            for (String narrower : List.of("Academic Research", "https://w3id.org/dpv#AcademicResearch")) {
+                assertEquals(DecisionResult.PERMIT,
+                        policyEvaluationService.evaluateAccess(createPropertyAccessRequest("read", narrower)).getResult(),
+                        "Should be PERMITTED when the purpose falls under the required one");
+            }
+
+            // A broader purpose does not
+            constraints.put("purpose", "Academic Research");
+            assertEquals(DecisionResult.DENY,
+                    policyEvaluationService.evaluateAccess(
+                            createPropertyAccessRequest("read", "Research and Development")).getResult(),
+                    "Should be DENIED when the purpose is broader than the required one");
         }
 
         @Test
@@ -1201,7 +1234,7 @@ class PolicyEvaluationServiceTest {
             // Setup
             setupEntityAccessMocks();
 
-            String entityUri = "http://example.org/resource#User/1";
+            String entityUri = "http://example.org/resource#User/9998/testdb/users/1";
             PolicyGroupDTO policy = createPolicyGroup(createAllPermissions(), new HashMap<>(), new HashMap<>());
 
             when(odrlService.policyExistsForEntity(eq(TEST_SUBJECT_ID), eq(TEST_DATA_SOURCE), eq(entityUri)))
@@ -1228,7 +1261,7 @@ class PolicyEvaluationServiceTest {
             // Setup
             setupEntityAccessMocks();
 
-            String entityUri = "http://example.org/resource#User/1";
+            String entityUri = "http://example.org/resource#User/9998/testdb/users/1";
 
             when(odrlService.policyExistsForEntity(eq(TEST_SUBJECT_ID), eq(TEST_DATA_SOURCE), eq(entityUri)))
                     .thenReturn(true);
@@ -1251,7 +1284,7 @@ class PolicyEvaluationServiceTest {
             // Setup
             setupEntityAccessMocks();
 
-            String entityUri = "http://example.org/resource#User/1";
+            String entityUri = "http://example.org/resource#User/9998/testdb/users/1";
 
             when(odrlService.policyExistsForEntity(eq(TEST_SUBJECT_ID), eq(TEST_DATA_SOURCE), eq(entityUri)))
                     .thenReturn(false);
@@ -1273,7 +1306,7 @@ class PolicyEvaluationServiceTest {
             // Setup
             setupEntityAccessMocks();
 
-            String entityUri = "http://example.org/resource#User/1";
+            String entityUri = "http://example.org/resource#User/9998/testdb/users/1";
 
             Map<String, Object> constraints = new HashMap<>();
             constraints.put("purpose", TEST_PURPOSE);
@@ -1302,7 +1335,7 @@ class PolicyEvaluationServiceTest {
             // Setup
             setupEntityAccessMocks();
 
-            String entityUri = "http://example.org/resource#User/1";
+            String entityUri = "http://example.org/resource#User/9998/testdb/users/1";
 
             Map<String, Object> constraints = new HashMap<>();
             constraints.put("expiration", LocalDate.now().minusDays(1).format(DateTimeFormatter.ISO_LOCAL_DATE));
@@ -1331,7 +1364,7 @@ class PolicyEvaluationServiceTest {
             // Setup
             setupEntityAccessMocks();
 
-            String entityUri = "http://example.org/resource#User/1";
+            String entityUri = "http://example.org/resource#User/9998/testdb/users/1";
 
             Map<String, Object> aiRestrictions = new HashMap<>();
             aiRestrictions.put("allowAiTraining", true);
@@ -1361,7 +1394,7 @@ class PolicyEvaluationServiceTest {
             // Setup
             setupEntityAccessMocks();
 
-            String entityUri = "http://example.org/resource#User/1";
+            String entityUri = "http://example.org/resource#User/9998/testdb/users/1";
             PolicyGroupDTO policy = createPolicyGroup(createAllPermissions(), new HashMap<>(), new HashMap<>());
 
             when(odrlService.policyExistsForEntity(eq(TEST_SUBJECT_ID), eq(TEST_DATA_SOURCE), eq(entityUri)))
@@ -1606,34 +1639,6 @@ class PolicyEvaluationServiceTest {
             // Assert
             assertEquals(DecisionResult.PERMIT, decision.getResult(),
                     "AI Training should be PERMITTED even without purpose");
-        }
-
-        @Test
-        @DisplayName("Test: Very long purpose string should handle gracefully")
-        void testVeryLongPurposeString() throws IOException {
-            // Setup
-            setupPropertyAccessMocks();
-
-            Map<String, Object> constraints = new HashMap<>();
-            constraints.put("purpose", "Service");
-            PolicyGroupDTO policy = createPolicyGroup(createAllPermissions(), constraints, new HashMap<>());
-
-            when(odrlService.policyExistsForProperty(eq(TEST_SUBJECT_ID), eq(TEST_DATA_SOURCE), eq(TEST_SCHEMA_PROPERTY)))
-                    .thenReturn(true);
-            when(odrlService.checkPropertyAccess(anyLong(), anyLong(), anyString(), anyString(), eq("read")))
-                    .thenReturn(true);
-            when(policyGroupService.getPolicyGroupsBySubject(TEST_SUBJECT_ID))
-                    .thenReturn(Collections.singletonList(policy));
-            setupPolicyAssignments(policy.getId());
-
-            // Execute with very long purpose that contains "Service"
-            String longPurpose = "Service " + "x".repeat(10000);
-            AccessRequestDTO request = createPropertyAccessRequest("read", longPurpose);
-            PolicyDecisionDTO decision = policyEvaluationService.evaluateAccess(request);
-
-            // Assert - should handle gracefully and permit since it contains "Service"
-            assertEquals(DecisionResult.PERMIT, decision.getResult(),
-                    "Should handle very long purpose string gracefully");
         }
 
         @Test

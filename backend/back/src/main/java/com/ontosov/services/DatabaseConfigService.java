@@ -19,9 +19,28 @@ import java.util.stream.Collectors;
 @Service
 public class DatabaseConfigService {
     private static final String ONTOP_DIR = "src/main/resources/ontop/controllers/";
+    private static final String RESOURCE_NS = "http://example.org/resource#";
 
     @Autowired
     private OntopService ontopService;
+
+    /**
+     * IRI prefix shared by all rows of a mapped table. Controller, database and table are part of it,
+     * so rows with the same primary key in different tables or databases never share an IRI.
+     * The class stays first, which is where the rest of the framework reads an entity's type.
+     */
+    private static String iriPath(String schemaClass, Long controllerId, String databaseName, String tableName) {
+        return schemaClass + "/" + controllerId + "/" + iriSafe(databaseName) + "/" + iriSafe(tableName) + "/";
+    }
+
+    /** Full IRI of one record, as Ontop produces it from the generated mapping. */
+    public static String entityIri(String schemaClass, Long controllerId, String databaseName, String tableName, String recordId) {
+        return RESOURCE_NS + iriPath(schemaClass, controllerId, databaseName, tableName) + recordId;
+    }
+
+    private static String iriSafe(String name) {
+        return name.replaceAll("[^A-Za-z0-9_-]", "_");
+    }
 
     private String getControllerDir(Long controllerId) {
         return ONTOP_DIR + controllerId + "/";
@@ -119,7 +138,7 @@ public class DatabaseConfigService {
         StringBuilder obdaContent = new StringBuilder();
 
         // Add prefix declarations
-        obdaContent.append("[PrefixDeclaration]\n").append(":       http://example.org/resource#\n").append("schema: http://schema.org/\n").append("xsd:    http://www.w3.org/2001/XMLSchema#\n\n").append("[MappingDeclaration] @collection [[\n");
+        obdaContent.append("[PrefixDeclaration]\n").append(":       " + RESOURCE_NS + "\n").append("schema: http://schema.org/\n").append("xsd:    http://www.w3.org/2001/XMLSchema#\n\n").append("[MappingDeclaration] @collection [[\n");
 
         // Group mappings by main entity and identify relationships
         Map<String, List<SchemaMappingDTO>> propertyMappings = new HashMap<>();
@@ -140,12 +159,12 @@ public class DatabaseConfigService {
             String primaryKey = getPrimaryKeyColumn(request.databaseConfig(), tableName);
             String schemaClass = mappings.get(0).getSchemaClass();
 
-            generateEntityMapping(obdaContent, tableName, primaryKey, schemaClass, mappings);
+            generateEntityMapping(obdaContent, tableName, iriPath(schemaClass, controllerId, databaseName, tableName), primaryKey, schemaClass, mappings);
         }
 
         // Generate relationship mappings
         for (SchemaMappingDTO mapping : relationshipMappings) {
-            generateRelationshipMapping(obdaContent, mapping, request.databaseConfig(), propertyMappings);
+            generateRelationshipMapping(obdaContent, mapping, controllerId, request.databaseConfig(), propertyMappings);
         }
 
         obdaContent.append("]]");
@@ -157,23 +176,25 @@ public class DatabaseConfigService {
         ontopService.invalidateControllerCache(controllerId);
     }
 
-    private void generateEntityMapping(StringBuilder obdaContent, String tableName, String primaryKey, String schemaClass, List<SchemaMappingDTO> mappings) {
+    private void generateEntityMapping(StringBuilder obdaContent, String tableName, String iriPath, String primaryKey, String schemaClass, List<SchemaMappingDTO> mappings) {
         StringBuilder target = new StringBuilder();
-        target.append(String.format(":%s/{%s} a schema:%s", schemaClass, primaryKey, schemaClass));
+        target.append(String.format(":%s{%s} a schema:%s", iriPath, primaryKey, schemaClass));
 
         StringBuilder source = new StringBuilder();
-        source.append("SELECT ").append(primaryKey);
+        Set<String> columns = new LinkedHashSet<>(List.of(primaryKey));
 
         for (SchemaMappingDTO mapping : mappings) {
             target.append(String.format(" ; schema:%s {%s}", mapping.getSchemaProperty(), mapping.getDatabaseColumn()));
-            source.append(", ").append(mapping.getDatabaseColumn());
+            // A column used twice, or the key mapped to a property, may appear only once in the query
+            columns.add(mapping.getDatabaseColumn());
         }
+        source.append("SELECT ").append(String.join(", ", columns));
         target.append(" .\n");
 
         obdaContent.append(String.format("mappingId %s_mapping\n", tableName)).append("target  ").append(target).append("source  ").append(source).append(" FROM ").append(tableName).append("\n\n");
     }
 
-    private void generateRelationshipMapping(StringBuilder obdaContent, SchemaMappingDTO mapping, DatabaseConfigDTO config, Map<String, List<SchemaMappingDTO>> propertyMappings) {
+    private void generateRelationshipMapping(StringBuilder obdaContent, SchemaMappingDTO mapping, Long controllerId, DatabaseConfigDTO config, Map<String, List<SchemaMappingDTO>> propertyMappings) {
         String sourceTable = mapping.getDatabaseTable();
         String targetTable = mapping.getTargetTable();
         String sourcePrimaryKey = getPrimaryKeyColumn(config, sourceTable);
@@ -183,9 +204,24 @@ public class DatabaseConfigService {
         String sourceSchemaClass = getSchemaClassForTable(sourceTable, propertyMappings);
         String targetSchemaClass = getSchemaClassForTable(targetTable, propertyMappings);
 
+        String sourceIri = iriPath(sourceSchemaClass, controllerId, config.getDatabaseName(), sourceTable);
+        String targetIri = iriPath(targetSchemaClass, controllerId, config.getDatabaseName(), targetTable);
+
         String mappingId = String.format("%s_%s_rel", sourceTable, targetTable);
 
-        obdaContent.append(String.format("mappingId %s\n", mappingId)).append(String.format("target  :%s/{%s} schema:%s :%s/{%s} .\n", sourceSchemaClass, sourcePrimaryKey, mapping.getSchemaProperty(), targetSchemaClass, targetPrimaryKey)).append("source  ").append(String.format("SELECT s.%s, t.%s FROM %s s JOIN %s t ON s.%s = t.%s", sourcePrimaryKey, targetPrimaryKey, sourceTable, targetTable, mapping.getDatabaseColumn(), mapping.getTargetKey())).append("\n\n");
+        // Two keys with the same name (e.g. both "id") need distinct names in the query
+        boolean sameKey = sourcePrimaryKey.equalsIgnoreCase(targetPrimaryKey);
+        String sourceColumn = sameKey ? "source_" + sourcePrimaryKey : sourcePrimaryKey;
+        String targetColumn = sameKey ? "target_" + targetPrimaryKey : targetPrimaryKey;
+        String select = sameKey
+                ? String.format("s.%s AS %s, t.%s AS %s", sourcePrimaryKey, sourceColumn, targetPrimaryKey, targetColumn)
+                : String.format("s.%s, t.%s", sourcePrimaryKey, targetPrimaryKey);
+
+        obdaContent.append(String.format("mappingId %s\n", mappingId))
+                .append(String.format("target  :%s{%s} schema:%s :%s{%s} .\n", sourceIri, sourceColumn, mapping.getSchemaProperty(), targetIri, targetColumn))
+                .append("source  ")
+                .append(String.format("SELECT %s FROM %s s JOIN %s t ON s.%s = t.%s", select, sourceTable, targetTable, mapping.getDatabaseColumn(), mapping.getTargetKey()))
+                .append("\n\n");
     }
 
     private String getSchemaClassForTable(String tableName, Map<String, List<SchemaMappingDTO>> propertyMappings) {
@@ -227,7 +263,7 @@ public class DatabaseConfigService {
                 String targetLine = lines.get(++i).trim();
 
                 if (targetLine.startsWith("target")) {
-                    Pattern relationPattern = Pattern.compile(":Resource/\\{[^}]+\\} schema:([^ ]+) :Resource");
+                    Pattern relationPattern = Pattern.compile("\\} schema:([^ ]+) :");
                     Matcher relationMatcher = relationPattern.matcher(targetLine);
 
                     if (relationMatcher.find()) {
