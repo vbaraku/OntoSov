@@ -8,7 +8,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
@@ -164,7 +166,8 @@ public class PolicyEvaluationService {
         if (!hasAccessPermission) {
             return createDenyDecision(
                     "No policy permits '" + request.getAction() + "' access to " +
-                            schemaOrgProperty + " from " + dataSourceIdentifier
+                            schemaOrgProperty + " from " + dataSourceIdentifier,
+                    firstId(findApplicablePolicyGroups(subject.getId(), dataSourceIdentifier, schemaOrgProperty))
             );
         }
 
@@ -183,6 +186,7 @@ public class PolicyEvaluationService {
 
         // 7. Evaluate ALL policies - collect denials and permits
         List<String> denyReasons = new ArrayList<>();
+        String denyingPolicyId = null;
         List<PolicyGroupDTO> permitPolicies = new ArrayList<>();
         List<ObligationDTO> allObligations = new ArrayList<>();
 
@@ -204,6 +208,7 @@ public class PolicyEvaluationService {
             if (!policyPermitsAction || !groupPermitsAction(policy, request.getAction())) {
                 String reason = "Policy '" + policy.getName() + "' does not permit action '" + request.getAction() + "'";
                 denyReasons.add(reason);
+                denyingPolicyId = denyingPolicyId != null ? denyingPolicyId : policy.getId();
                 System.out.println("  DENY: " + reason);
                 continue;
             }
@@ -212,6 +217,7 @@ public class PolicyEvaluationService {
             if (!checkConstraints(policy, request)) {
                 String reason = "Policy '" + policy.getName() + "' constraints not satisfied (purpose/expiration)";
                 denyReasons.add(reason);
+                denyingPolicyId = denyingPolicyId != null ? denyingPolicyId : policy.getId();
                 System.out.println("  DENY: " + reason);
                 continue;
             }
@@ -220,6 +226,7 @@ public class PolicyEvaluationService {
             if (!checkAiRestrictions(policy, request)) {
                 String reason = "Policy '" + policy.getName() + "' AI training restrictions not satisfied";
                 denyReasons.add(reason);
+                denyingPolicyId = denyingPolicyId != null ? denyingPolicyId : policy.getId();
                 System.out.println("  DENY: " + reason);
                 continue;
             }
@@ -235,7 +242,7 @@ public class PolicyEvaluationService {
             String combinedReason = "Access denied by " + denyReasons.size() + " policy/policies:\n" +
                     String.join("\n", denyReasons);
             System.out.println("FINAL DECISION: DENY (" + denyReasons.size() + " policies denied)");
-            return createDenyDecision(combinedReason);
+            return createDenyDecision(combinedReason, denyingPolicyId);
         }
 
         // 9. All policies permit - return PERMIT with merged obligations
@@ -305,8 +312,9 @@ public class PolicyEvaluationService {
                 return decision;
             }
 
-            // Construct full entity URI: http://example.org/resource#EntityType/recordId
-            entityUri = "http://example.org/resource#" + entityType + "/" + request.getRecordId();
+            // Same IRI the generated mapping gives this record
+            entityUri = DatabaseConfigService.entityIri(entityType, request.getControllerId(), databaseName,
+                    request.getTableName(), request.getRecordId());
 
             System.out.println("Resolved identifiers for entity access:");
             System.out.println("  Controller name: " + controllerName);
@@ -348,7 +356,8 @@ public class PolicyEvaluationService {
         if (!hasAccessPermission) {
             return createDenyDecision(
                     "No policy permits '" + request.getAction() + "' access to entity " +
-                            entityUri + " from " + dataSourceIdentifier
+                            entityUri + " from " + dataSourceIdentifier,
+                    firstId(findApplicablePolicyGroupsForEntity(subject.getId(), dataSourceIdentifier, entityUri))
             );
         }
 
@@ -367,6 +376,7 @@ public class PolicyEvaluationService {
 
         // 7. Evaluate ALL policies - collect denials and permits
         List<String> denyReasons = new ArrayList<>();
+        String denyingPolicyId = null;
         List<PolicyGroupDTO> permitPolicies = new ArrayList<>();
         List<ObligationDTO> allObligations = new ArrayList<>();
 
@@ -388,6 +398,7 @@ public class PolicyEvaluationService {
             if (!policyPermitsAction || !groupPermitsAction(policy, request.getAction())) {
                 String reason = "Policy '" + policy.getName() + "' does not permit action '" + request.getAction() + "'";
                 denyReasons.add(reason);
+                denyingPolicyId = denyingPolicyId != null ? denyingPolicyId : policy.getId();
                 System.out.println("  DENY: " + reason);
                 continue;
             }
@@ -396,6 +407,7 @@ public class PolicyEvaluationService {
             if (!checkConstraints(policy, request)) {
                 String reason = "Policy '" + policy.getName() + "' constraints not satisfied (purpose/expiration)";
                 denyReasons.add(reason);
+                denyingPolicyId = denyingPolicyId != null ? denyingPolicyId : policy.getId();
                 System.out.println("  DENY: " + reason);
                 continue;
             }
@@ -404,6 +416,7 @@ public class PolicyEvaluationService {
             if (!checkAiRestrictions(policy, request)) {
                 String reason = "Policy '" + policy.getName() + "' AI training restrictions not satisfied";
                 denyReasons.add(reason);
+                denyingPolicyId = denyingPolicyId != null ? denyingPolicyId : policy.getId();
                 System.out.println("  DENY: " + reason);
                 continue;
             }
@@ -419,7 +432,7 @@ public class PolicyEvaluationService {
             String combinedReason = "Access denied by " + denyReasons.size() + " policy/policies:\n" +
                     String.join("\n", denyReasons);
             System.out.println("FINAL DECISION: DENY (" + denyReasons.size() + " policies denied)");
-            return createDenyDecision(combinedReason);
+            return createDenyDecision(combinedReason, denyingPolicyId);
         }
 
         // 9. All policies permit - return PERMIT with merged obligations
@@ -496,6 +509,19 @@ public class PolicyEvaluationService {
     }
 
     /**
+     * Creates a DENY decision that names the policy group it was taken against
+     */
+    private PolicyDecisionDTO createDenyDecision(String reason, String policyGroupId) {
+        PolicyDecisionDTO decision = createDenyDecision(reason);
+        decision.setPolicyGroupId(policyGroupId);
+        return decision;
+    }
+
+    private String firstId(List<PolicyGroupDTO> policies) {
+        return policies.isEmpty() ? null : policies.get(0).getId();
+    }
+
+    /**
      * Creates a DENY decision with a reason
      */
     private PolicyDecisionDTO createDenyDecision(String reason) {
@@ -561,12 +587,8 @@ public class PolicyEvaluationService {
                         return false;
                     }
 
-                    // Support both DPV labels and URIs
-                    // Convert purposes to comparable format
-                    String normalizedRequired = normalizePurpose(requiredPurpose);
-                    String normalizedRequest = normalizePurpose(requestPurpose);
-
-                    if (!normalizedRequest.toLowerCase().contains(normalizedRequired.toLowerCase())) {
+                    // The stated purpose must be the required one or fall under it in DPV (labels or URIs)
+                    if (!DPVPurpose.isA(requestPurpose, requiredPurpose)) {
                         return false;
                     }
                 }
@@ -578,7 +600,10 @@ public class PolicyEvaluationService {
             String expirationStr = constraints.get("expiration").toString().trim();
             if (!expirationStr.isEmpty()) {
                 try {
-                    LocalDate expirationDate = LocalDate.parse(expirationStr, DateTimeFormatter.ISO_LOCAL_DATE);
+                    // Policies saved from the interface may hold a timestamp instead of a date
+                    LocalDate expirationDate = expirationStr.length() > 10
+                            ? Instant.parse(expirationStr).atZone(ZoneId.systemDefault()).toLocalDate()
+                            : LocalDate.parse(expirationStr, DateTimeFormatter.ISO_LOCAL_DATE);
                     if (LocalDate.now().isAfter(expirationDate)) {
                         return false;
                     }
@@ -634,24 +659,6 @@ public class PolicyEvaluationService {
         }
 
         return true;
-    }
-
-    /**
-     * Helper: Normalize purpose for comparison (supports both DPV URIs and labels)
-     */
-    private String normalizePurpose(String purpose) {
-        if (purpose == null || purpose.trim().isEmpty()) {
-            return "";
-        }
-
-        // If it's a URI, try to convert to label
-        if (purpose.startsWith("http")) {
-            String label = DPVPurpose.getLabel(purpose);
-            return label != null ? label : purpose;
-        }
-
-        // If it's a label, it might also have a URI equivalent - return label as-is
-        return purpose;
     }
 
     /**
@@ -719,4 +726,4 @@ public class PolicyEvaluationService {
 
         return obligations;
     }
-}
+}

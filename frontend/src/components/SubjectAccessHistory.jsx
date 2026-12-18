@@ -336,10 +336,9 @@ const SubjectAccessHistory = ({ subjectId, controllers }) => {
       {/* Info Alert */}
       <Alert severity="info" sx={{ mb: 3 }}>
         <Typography variant="body2">
-          <strong>Your data sovereignty in action:</strong> Every access attempt is
-          logged on the blockchain, creating an immutable audit trail. Controllers
-          cannot access your data without your permission, and you can verify all
-          requests independently.
+          <strong>Your data sovereignty in action:</strong> Every access request the
+          framework decides on is recorded on the blockchain. You can check each
+          entry against its record independently.
         </Typography>
       </Alert>
 
@@ -365,7 +364,7 @@ const SubjectAccessHistory = ({ subjectId, controllers }) => {
           <Typography variant="body2">
             {blockchainStatus.connected ? (
               <>
-                <strong>Independent Verification:</strong> Your browser will query the blockchain to verify that the access logs shown here match the immutable records on the blockchain.
+                <strong>Independent Verification:</strong> Your browser will query the blockchain to verify that the access logs shown here match the records on the blockchain.
               </>
             ) : (
               `Cannot connect to blockchain: ${blockchainStatus.error || "Unknown error"}`

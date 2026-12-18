@@ -14,8 +14,9 @@ import {
   Description as JsonIcon,
   TableChart as CsvIcon,
 } from "@mui/icons-material";
+import { flattenRecord } from "../utils/records";
 
-const DataExport = ({ data, user, policyStatus, policyGroups }) => {
+const DataExport = ({ data, unavailable = [], user, policyStatus, policyGroups }) => {
   const [anchorEl, setAnchorEl] = useState(null);
   const [exporting, setExporting] = useState(false);
   const open = Boolean(anchorEl);
@@ -96,7 +97,7 @@ const DataExport = ({ data, user, policyStatus, policyGroups }) => {
             }
           }
 
-          Object.entries(entity.properties).forEach(([property, value]) => {
+          flattenRecord(entity).forEach(([property, value]) => {
             flattened.push({
               Source: source,
               Type: "Transactional Data",
@@ -199,6 +200,7 @@ const DataExport = ({ data, user, policyStatus, policyGroups }) => {
               type: entityType,
               recordNumber: index + 1,
               properties: entity.properties,
+              nested: entity.nested,
               protected: isProtected,
               policies: policyNames,
             });
@@ -240,6 +242,7 @@ const DataExport = ({ data, user, policyStatus, policyGroups }) => {
               : 0,
         },
         dataSources: dataBySource,
+        unavailableSources: unavailable,
         policyGroups: policyGroups
           ? policyGroups.map((group) => {
             // Get permissions (actions that are allowed)

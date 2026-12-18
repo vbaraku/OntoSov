@@ -1,6 +1,8 @@
 package com.ontosov.controllers;
 
 import com.ontosov.services.OntopService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -12,127 +14,109 @@ import java.util.stream.Collectors;
 @RequestMapping("/api/ontop")
 public class OntopController {
 
+    private static final Logger log = LoggerFactory.getLogger(OntopController.class);
+    private static final String SCHEMA = "http://schema.org/";
+    private static final String PERSON = SCHEMA + "Person";
+    private static final int MAX_NESTING = 2; // the query goes two steps beyond a first-level record
+
     @Autowired
     private OntopService ontopService;
 
+    /**
+     * Returns {"sources": {database: {...}}, "unavailable": [database, ...]}. Databases that failed or
+     * did not answer in time are named, so that a missing source is not mistaken for an empty one.
+     */
     @GetMapping("/person/{taxId}/controller/{controllerId}")
-    public ResponseEntity<Map<String, Map<String, Object>>> getPersonData(
+    public ResponseEntity<Map<String, Object>> getPersonData(
             @PathVariable String taxId,
             @PathVariable Long controllerId) {
         try {
-            String query = ontopService.getPersonDataQuery();
-            List<Map<String, String>> results = ontopService.executeQuery(controllerId, taxId, query);
+            OntopService.FederationResult result =
+                    ontopService.executeFederation(controllerId, taxId, ontopService.getPersonDataQuery());
 
-            Map<String, Map<String, Object>> formattedResults = new HashMap<>();
+            Map<String, Object> sources = new LinkedHashMap<>();
+            result.rows().stream()
+                    .collect(Collectors.groupingBy(row -> row.get("source"), LinkedHashMap::new, Collectors.toList()))
+                    .forEach((source, rows) -> sources.put(source, buildSource(rows)));
 
-            // Group results by source
-            Map<String, List<Map<String, String>>> resultsBySource = results.stream()
-                    .collect(Collectors.groupingBy(m -> m.get("source")));
-
-            for (Map.Entry<String, List<Map<String, String>>> sourceEntry : resultsBySource.entrySet()) {
-                String source = sourceEntry.getKey();
-                List<Map<String, String>> sourceResults = sourceEntry.getValue();
-
-                Map<String, Object> sourceData = new HashMap<>();
-
-                // Separate person data from transactional data
-                Map<String, List<Map<String, String>>> personResults = new HashMap<>();
-                Map<String, List<Map<String, String>>> transactionalResults = new HashMap<>();
-
-                for (Map<String, String> result : sourceResults) {
-                    String entityType = extractEntityType(result.get("entity"));
-                    String parentEntityType = extractEntityType(result.get("parentEntity"));
-                    String entityUri = result.get("entity");
-                    String parentEntityUri = result.get("parentEntity");
-
-                    // Add debugging
-                    // System.out.println("DEBUG - Entity: " + entityUri + " -> Type: " + entityType);
-                    // System.out.println("DEBUG - Parent: " + parentEntityUri + " -> Type: " + parentEntityType);
-                    // System.out.println("DEBUG - Property: " + result.get("property") + " = " + result.get("value"));
-                    // System.out.println("---");
-
-                    // Handle Person properties correctly
-                    if ("Person".equals(entityType) && "Person".equals(parentEntityType)) {
-                        // Genuine Person properties
-                        personResults.computeIfAbsent("Person", k -> new ArrayList<>()).add(result);
-                    } else if ("Person".equals(entityType) && !"Person".equals(parentEntityType)) {
-                        // Person entity appearing as child of Order/MedicalEntity - this is wrong, skip it
-                        System.out.println("SKIPPING: Person property with non-Person parent: " + result.get("property"));
-                        continue;
-                    } else if (!entityUri.equals(parentEntityUri)) {
-                        // Genuine second-level entity (Product in Order)
-                        String parentKey = parentEntityType + ":" + parentEntityUri;
-                        transactionalResults.computeIfAbsent(parentKey, k -> new ArrayList<>()).add(result);
-                    } else {
-                        // First-level entity (Order, MedicalEntity)
-                        String entityKey = entityType + ":" + entityUri;
-                        transactionalResults.computeIfAbsent(entityKey, k -> new ArrayList<>()).add(result);
-                    }
-                }
-
-                // Process person data
-                if (personResults.containsKey("Person")) {
-                    Map<String, Object> personProperties = new HashMap<>();
-                    personResults.get("Person").forEach(item -> {
-                        String propertyName = item.get("property").replace("http://schema.org/", "");
-                        personProperties.put(propertyName, item.get("value"));
-                    });
-                    sourceData.put("Person", personProperties);
-                }
-
-                // Process and merge transactional data
-                Map<String, List<Map<String, Object>>> entitiesByType = new HashMap<>();
-
-                for (Map.Entry<String, List<Map<String, String>>> entry : transactionalResults.entrySet()) {
-                    String key = entry.getKey();
-                    String[] parts = key.split(":", 2);
-                    String entityType = parts[0];
-                    String entityId = parts[1];
-
-                    // Create entity with merged properties
-                    Map<String, Object> entity = new HashMap<>();
-                    entity.put("entityId", entityId);
-
-                    Map<String, String> properties = new HashMap<>();
-                    entry.getValue().forEach(item -> {
-                        String propertyName = item.get("property").replace("http://schema.org/", "");
-                        properties.put(propertyName, item.get("value"));
-                    });
-                    entity.put("properties", properties);
-
-                    entitiesByType.computeIfAbsent(entityType, k -> new ArrayList<>()).add(entity);
-                }
-
-                // Add to source data
-                entitiesByType.forEach((entityType, entities) -> {
-                    sourceData.put(entityType, entities);
-                });
-
-                formattedResults.put(source, sourceData);
-            }
-
-            return ResponseEntity.ok(formattedResults);
+            Map<String, Object> response = new LinkedHashMap<>();
+            response.put("sources", sources);
+            response.put("unavailable", result.unavailable());
+            return ResponseEntity.ok(response);
         } catch (Exception e) {
-            e.printStackTrace();
+            log.error("Error assembling the federation view of controller {}", controllerId, e);
             return ResponseEntity.internalServerError().build();
         }
     }
 
-    private String extractEntityType(String entityUri) {
-        if (entityUri.contains("#")) {
-            String afterHash = entityUri.substring(entityUri.lastIndexOf('#') + 1);
-            if (afterHash.contains("/")) {
-                return afterHash.substring(0, afterHash.indexOf("/"));
+    /** Turns the flat rows of one database into profile attributes and records with their nested entities. */
+    static Map<String, Object> buildSource(List<Map<String, String>> rows) {
+        Map<String, Object> person = new LinkedHashMap<>();
+        Map<String, Map<String, Object>> records = new LinkedHashMap<>();
+        Map<String, Map<String, Map<String, Object>>> children = new LinkedHashMap<>(); // parent -> its entities
+
+        for (Map<String, String> row : rows) {
+            String entity = row.get("entity");
+            String parent = row.get("parentEntity");
+            String property = localName(row.get("property"));
+
+            if (PERSON.equals(row.get("type"))) {
+                person.put(property, row.get("value"));
+                continue;
             }
-            return afterHash;
-        } else if (entityUri.contains("/")) {
-            String[] parts = entityUri.split("/");
-            for (int i = parts.length - 1; i >= 0; i--) {
-                if (!parts[i].matches("\\d+")) { // Skip numeric IDs
-                    return parts[i];
-                }
-            }
+            Map<String, Map<String, Object>> level = entity.equals(parent)
+                    ? records
+                    : children.computeIfAbsent(parent, k -> new LinkedHashMap<>());
+            Map<String, Object> node = level.computeIfAbsent(entity, k -> newNode(entity, localName(row.get("type"))));
+            propertiesOf(node).put(property, row.get("value"));
         }
-        return "Unknown";
+
+        // A parent without attributes of its own has no rows: list its entities as records themselves
+        Set<String> known = new HashSet<>(records.keySet());
+        children.values().forEach(level -> known.addAll(level.keySet()));
+        children.forEach((parent, level) -> {
+            if (!known.contains(parent)) {
+                level.forEach(records::putIfAbsent);
+            }
+        });
+
+        Map<String, Object> source = new LinkedHashMap<>();
+        if (!person.isEmpty()) {
+            source.put("Person", person);
+        }
+        records.values().stream()
+                .map(record -> withNested(record, children, MAX_NESTING))
+                .collect(Collectors.groupingBy(r -> (String) r.get("type"), LinkedHashMap::new, Collectors.toList()))
+                .forEach(source::put);
+        return source;
+    }
+
+    private static Map<String, Object> newNode(String entity, String type) {
+        Map<String, Object> node = new LinkedHashMap<>();
+        node.put("entityId", entity);
+        node.put("type", type);
+        node.put("properties", new LinkedHashMap<String, String>());
+        return node;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, String> propertiesOf(Map<String, Object> node) {
+        return (Map<String, String>) node.get("properties");
+    }
+
+    private static Map<String, Object> withNested(
+            Map<String, Object> node, Map<String, Map<String, Map<String, Object>>> children, int depth) {
+        Map<String, Object> copy = new LinkedHashMap<>(node);
+        List<Map<String, Object>> nested = new ArrayList<>();
+        if (depth > 0) {
+            children.getOrDefault((String) node.get("entityId"), Map.of()).values()
+                    .forEach(child -> nested.add(withNested(child, children, depth - 1)));
+        }
+        copy.put("nested", nested);
+        return copy;
+    }
+
+    private static String localName(String iri) {
+        return iri.startsWith(SCHEMA) ? iri.substring(SCHEMA.length()) : iri;
     }
 }

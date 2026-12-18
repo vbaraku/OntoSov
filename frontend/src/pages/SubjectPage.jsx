@@ -6,6 +6,7 @@ import SubjectAccessHistory from "../components/SubjectAccessHistory";
 import SkeletonSubjectLoading from "../components/SkeletonSubjectLoading";
 import DataExport from "../components/DataExport";
 import ProtectAllDataDialog from "../components/ProtectAllDataDialog";
+import { flattenRecord } from "../utils/records";
 import {
   Box,
   Typography,
@@ -90,6 +91,7 @@ function TabPanel({ children, value, index, ...other }) {
 const SubjectPage = () => {
   const { user } = useContext(AuthContext);
   const [data, setData] = useState({});
+  const [unavailable, setUnavailable] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [policyDialogOpen, setPolicyDialogOpen] = useState(false);
@@ -133,20 +135,30 @@ const SubjectPage = () => {
           fetch(
             `http://localhost:8080/api/ontop/person/${user.taxid}/controller/${controller.id}`
           )
-            .then((res) => res.json())
-            .catch((err) => null)
+            .then((res) => (res.ok ? res.json() : null))
+            .catch(() => null)
         )
       );
 
+      // A controller or database that did not answer is listed, not left out
+      const missing = [];
+
       const combinedData = controllerData.reduce((acc, data, index) => {
-        if (data) {
-          Object.entries(data).forEach(([source, sourceData]) => {
-            acc[`${availableControllers[index].name} - ${source}`] = sourceData;
-          });
+        const controllerName = availableControllers[index].name;
+        if (!data) {
+          missing.push(controllerName);
+          return acc;
         }
+        data.unavailable.forEach((source) =>
+          missing.push(`${controllerName} - ${source}`)
+        );
+        Object.entries(data.sources).forEach(([source, sourceData]) => {
+          acc[`${controllerName} - ${source}`] = sourceData;
+        });
         return acc;
       }, {});
 
+      setUnavailable(missing);
       setData(combinedData);
       setLoading(false);
     } catch (err) {
@@ -437,7 +449,8 @@ const SubjectPage = () => {
         const entityData = sourceData[entityType];
 
         entityData.forEach((entity, index) => {
-          const matchesSearch = Object.entries(entity.properties).some(
+          const attributes = flattenRecord(entity);
+          const matchesSearch = attributes.some(
             ([property, value]) =>
               property.toLowerCase().includes(searchTerm.toLowerCase()) ||
               value.toString().toLowerCase().includes(searchTerm.toLowerCase())
@@ -452,7 +465,7 @@ const SubjectPage = () => {
           if (filterTab === 1 && !isProtected) return;
           if (filterTab === 2 && isProtected) return;
 
-          const propertyText = Object.entries(entity.properties)
+          const propertyText = attributes
             .map(([prop, val]) => `${prop}: ${val}`)
             .join(" • ");
 
@@ -884,6 +897,7 @@ const SubjectPage = () => {
                   )}
                   <DataExport
                     data={data}
+                    unavailable={unavailable}
                     user={user}
                     policyStatus={policyStatus}
                     policyGroups={policyGroups}
@@ -894,7 +908,14 @@ const SubjectPage = () => {
           </Card>
 
           {/* Data Display */}
-          {Object.keys(data).length === 0 && (
+          {unavailable.length > 0 && (
+            <Alert severity="warning" sx={{ mb: 2 }}>
+              The following sources could not be reached, so any data they hold
+              about you is not shown here: {unavailable.join(", ")}.
+            </Alert>
+          )}
+
+          {Object.keys(data).length === 0 && unavailable.length === 0 && (
             <Alert severity="info">
               No data available. Connect databases to see your personal
               information.

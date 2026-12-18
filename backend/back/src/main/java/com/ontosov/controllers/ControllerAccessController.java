@@ -44,8 +44,13 @@ public class ControllerAccessController {
             // 1. Evaluate the access request using PDP
             PolicyDecisionDTO decision = policyEvaluationService.evaluateAccess(request);
 
-            // 2. Build the off-chain record of the decision
+            // 2. Build the off-chain record of the decision, with the policy version in force
             AccessLog log = createAccessLog(request, decision);
+            if (decision.getPolicyGroupId() != null && log.getSubjectId() != null) {
+                decision.setPolicyVersion(blockchainService.getPolicyVersion(
+                        "0x" + String.format("%040x", log.getSubjectId()), decision.getPolicyGroupId()).intValue());
+                log.setPolicyVersion(decision.getPolicyVersion());
+            }
 
             // 3. Record the decision on the blockchain. Fails closed: a decision that cannot be
             // recorded on-chain is not returned to the controller and is not stored off-chain,

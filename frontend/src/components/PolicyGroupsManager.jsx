@@ -31,6 +31,7 @@ import {
   Chip,
 } from "@mui/material";
 import { DatePicker } from "@mui/x-date-pickers/DatePicker";
+import { format, isValid, parseISO } from "date-fns";
 import HelpOutlineIcon from "@mui/icons-material/HelpOutline";
 import EditIcon from "@mui/icons-material/Edit";
 import DeleteIcon from "@mui/icons-material/Delete";
@@ -89,6 +90,25 @@ const initialFormState = {
     aiAlgorithm: "",
   },
   transformations: [],
+};
+
+// The date picker holds a Date; the backend expects the expiration as yyyy-MM-dd
+const withExpiration = (group, expiration) => ({
+  ...group,
+  constraints: { ...group.constraints, expiration },
+});
+
+const toRequest = (group) => {
+  const date = group.constraints?.expiration;
+  return withExpiration(
+    group,
+    date && isValid(date) ? format(date, "yyyy-MM-dd") : null
+  );
+};
+
+const toForm = (group) => {
+  const date = group.constraints?.expiration;
+  return withExpiration(group, date ? parseISO(date) : null);
 };
 
 const PolicyGroupForm = React.memo(
@@ -845,7 +865,7 @@ const PolicyGroupsManager = ({
           headers: {
             "Content-Type": "application/json",
           },
-          body: JSON.stringify(formState),
+          body: JSON.stringify(toRequest(formState)),
         }
       );
 
@@ -887,7 +907,7 @@ const PolicyGroupsManager = ({
           headers: {
             "Content-Type": "application/json",
           },
-          body: JSON.stringify(formState),
+          body: JSON.stringify(toRequest(formState)),
         }
       );
 
@@ -953,7 +973,7 @@ const PolicyGroupsManager = ({
   };
 
   const handleEditGroup = (group) => {
-    setFormState(group);
+    setFormState(toForm(group));
     setCreateDialogOpen(true);
   };
 

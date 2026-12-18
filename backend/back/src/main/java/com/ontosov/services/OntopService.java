@@ -21,7 +21,11 @@ import java.util.stream.Collectors;
 public class OntopService {
     private static final Logger log = LoggerFactory.getLogger(OntopService.class);
     private static final String ONTOP_DIR = "src/main/resources/ontop/controllers/";
+    private static final int REQUEST_TIMEOUT_SECONDS = 30;
     private final ExecutorService executorService = Executors.newFixedThreadPool(10);
+
+    /** Merged rows of a federation request, and the databases that could not be queried for it. */
+    public record FederationResult(List<Map<String, String>> rows, Set<String> unavailable) {}
 
     // Cache for database configurations per controller (controllerId -> configs)
     private final ConcurrentHashMap<Long, Map<String, DatabaseConfig>> controllerConfigCache = new ConcurrentHashMap<>();
@@ -103,6 +107,9 @@ public class OntopService {
             log.info("Cache MISS for controller {} OBDA files - scanning directory", id);
             try {
                 Path controllerDir = Paths.get(ONTOP_DIR, id.toString());
+                if (!Files.isDirectory(controllerDir)) {
+                    return Collections.emptyList();
+                }
                 return Files.list(controllerDir)
                         .filter(path -> path.toString().endsWith(".obda"))
                         .collect(Collectors.toList());
@@ -139,6 +146,10 @@ public class OntopService {
     private Properties loadDatabaseProperties(Long controllerId) {
         Properties properties = new Properties();
         Path propertiesPath = Paths.get(ONTOP_DIR, controllerId.toString(), "database_configs.properties");
+
+        if (!Files.exists(propertiesPath)) {
+            return properties; // controller has not registered a database yet
+        }
 
         try {
             properties.load(Files.newBufferedReader(propertiesPath));
@@ -182,46 +193,50 @@ public class OntopService {
     }
 
     public List<Map<String, String>> executeQuery(Long controllerId, String taxId, String sparqlQuery) {
-        try {
-            Map<String, DatabaseConfig> dbConfigs = getDatabaseConfigs(controllerId);
-            List<Path> obdaFiles = getObdaFiles(controllerId);
+        return executeFederation(controllerId, taxId, sparqlQuery).rows();
+    }
 
-            List<Future<List<Map<String, String>>>> futures = new ArrayList<>();
+    /**
+     * Runs the query on every database of the controller in parallel. The whole request shares one
+     * deadline: a database that has not answered by then is cancelled and reported as unavailable,
+     * as is one that fails.
+     */
+    public FederationResult executeFederation(Long controllerId, String taxId, String sparqlQuery) {
+        Map<String, DatabaseConfig> dbConfigs = getDatabaseConfigs(controllerId);
+        Map<String, Future<List<Map<String, String>>>> futures = new LinkedHashMap<>();
+        List<Map<String, String>> rows = new ArrayList<>();
+        Set<String> unavailable = new LinkedHashSet<>();
 
-            for (Path obdaPath : obdaFiles) {
-                String dbName = extractDatabaseName(obdaPath);
-                DatabaseConfig dbConfig = findDatabaseConfig(dbConfigs, dbName);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(REQUEST_TIMEOUT_SECONDS);
 
-                if (dbConfig != null) {
-                    futures.add(executorService.submit(() ->
-                            queryDatabase(controllerId, dbConfig, obdaPath, sparqlQuery, taxId)));
-                }
+        for (Path obdaPath : getObdaFiles(controllerId)) {
+            String dbName = extractDatabaseName(obdaPath);
+            DatabaseConfig dbConfig = findDatabaseConfig(dbConfigs, dbName);
+
+            if (dbConfig == null) {
+                log.warn("No configuration for mapping file {}", obdaPath);
+                unavailable.add(dbName);
+                continue;
             }
-
-            List<Map<String, String>> mergedResults = new ArrayList<>();
-            Set<String> seenValues = new HashSet<>();
-
-            for (Future<List<Map<String, String>>> future : futures) {
-                try {
-                    List<Map<String, String>> dbResults = future.get(30, TimeUnit.SECONDS);
-                    for (Map<String, String> result : dbResults) {
-                        String uniqueKey = result.get("entity") + "|" + result.get("property") + "|" + result.get("value");
-                        if (!seenValues.contains(uniqueKey)) {
-                            seenValues.add(uniqueKey);
-                            mergedResults.add(result);
-                        }
-                    }
-                } catch (Exception e) {
-                    log.error("Error executing query on database", e);
-                }
-            }
-
-            return mergedResults;
-
-        } catch (Exception e) {
-            log.error("Error executing federated query", e);
-            throw new RuntimeException("Error executing federated query", e);
+            futures.put(dbConfig.name, executorService.submit(() ->
+                    queryDatabase(controllerId, dbConfig, obdaPath, sparqlQuery, taxId)));
         }
+
+        for (Map.Entry<String, Future<List<Map<String, String>>>> entry : futures.entrySet()) {
+            try {
+                long remaining = Math.max(0, deadline - System.nanoTime());
+                rows.addAll(entry.getValue().get(remaining, TimeUnit.NANOSECONDS));
+            } catch (TimeoutException e) {
+                entry.getValue().cancel(true);
+                log.error("Database {} did not answer within the deadline", entry.getKey());
+                unavailable.add(entry.getKey());
+            } catch (Exception e) {
+                log.error("Error executing query on database {}", entry.getKey(), e);
+                unavailable.add(entry.getKey());
+            }
+        }
+
+        return new FederationResult(rows, unavailable);
     }
 
     private List<Map<String, String>> queryDatabase(
@@ -242,12 +257,14 @@ public class OntopService {
 
                 log.info("Query: {}", parameterizedQuery);
                 TupleQuery query = conn.prepareTupleQuery(parameterizedQuery);
+                query.setMaxExecutionTime(REQUEST_TIMEOUT_SECONDS); // stops the SQL statement in the database
 
                 try (TupleQueryResult rs = query.evaluate()) {
                     while (rs.hasNext()) {
                         var bindingSet = rs.next();
 
                         if (bindingSet.getValue("entity") == null ||
+                                bindingSet.getValue("type") == null ||
                                 bindingSet.getValue("parentEntity") == null ||
                                 bindingSet.getValue("property") == null ||
                                 bindingSet.getValue("value") == null) {
@@ -257,6 +274,7 @@ public class OntopService {
 
                         Map<String, String> resultRow = new HashMap<>();
                         resultRow.put("entity", bindingSet.getValue("entity").stringValue());
+                        resultRow.put("type", bindingSet.getValue("type").stringValue());
                         resultRow.put("parentEntity", bindingSet.getValue("parentEntity").stringValue());
                         resultRow.put("property", bindingSet.getValue("property").stringValue());
                         resultRow.put("value", bindingSet.getValue("value").stringValue());
@@ -269,8 +287,12 @@ public class OntopService {
             }
         } catch (Exception e) {
             log.error("Error querying database: {}", config.name, e);
-            // If repository fails, remove from cache and let next call recreate it
-            repositoryCache.remove(cacheKey);
+            // Discard the failed repository and close its connections; the next call recreates it
+            OntopRepository failed = repositoryCache.remove(cacheKey);
+            if (failed != null) {
+                failed.shutDown();
+            }
+            throw new RuntimeException("Query failed on database " + config.name, e);
         }
 
         return results;
@@ -291,37 +313,54 @@ public class OntopService {
     public String getPersonDataQuery() {
         return """
                 PREFIX schema: <http://schema.org/>
-                PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
-                
-                SELECT ?entity ?parentEntity ?property ?value
+
+                SELECT DISTINCT ?entity ?type ?parentEntity ?property ?value
                 WHERE {
                     ?person a schema:Person ;
                             schema:taxID ?taxIdParam .
-                
                     {
-                        # Direct person properties - simplified binding
-                        ?person ?property ?value .
+                        # Profile: the person's own attributes
+                        ?person a ?type ;
+                                ?property ?value .
                         BIND(?person AS ?entity)
                         BIND(?person AS ?parentEntity)
-                        FILTER(?property != rdf:type && !isURI(?value))
+                        FILTER(!isIRI(?value))
                     }
                     UNION
                     {
-                        # First-level entities (Orders, MedicalEntity, etc.)
-                        ?entity ?relationToPerson ?person ;
-                               ?property ?value .
+                        # Records linked to the person, in either direction
+                        { ?entity ?link ?person } UNION { ?person ?link ?entity }
+                        ?entity a ?type ;
+                                ?property ?value .
                         BIND(?entity AS ?parentEntity)
-                        FILTER(!isURI(?value) && ?property != ?relationToPerson)
+                        FILTER(!isIRI(?value) && ?type != schema:Person)
                     }
                     UNION
                     {
-                        # Second-level entities (Products in Orders)
-                        ?firstLevel ?relationToPerson ?person .
-                        ?firstLevel ?relationToSecondLevel ?entity .
-                        ?entity ?property ?value .
-                        BIND(?firstLevel AS ?parentEntity)
-                        FILTER(!isURI(?value))
-                        FILTER(?entity != ?person)
+                        # Entities a record points to (the items of an order)
+                        { ?parentEntity ?link ?person }
+                        UNION { ?person ?link ?parentEntity }
+                        ?parentEntity a ?parentType ;
+                                      ?link2 ?entity .
+                        ?entity a ?type ;
+                                ?property ?value .
+                        FILTER(!isIRI(?value) && ?type != schema:Person
+                               && ?parentType != schema:Person)
+                    }
+                    UNION
+                    {
+                        # One step further (the product of an item)
+                        { ?record ?link ?person } UNION { ?person ?link ?record }
+                        ?record a ?recordType ;
+                                ?link2 ?parentEntity .
+                        ?parentEntity a ?parentType ;
+                                      ?link3 ?entity .
+                        ?entity a ?type ;
+                                ?property ?value .
+                        FILTER(!isIRI(?value) && ?type != schema:Person
+                               && ?parentType != schema:Person
+                               && ?recordType != schema:Person
+                               && ?entity != ?record)
                     }
                 }
                 """;
